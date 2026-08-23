@@ -1,0 +1,93 @@
+# HA LED
+
+An Android app that connects to a Home Assistant MQTT broker and exposes the tablet's
+RGB LED as a controllable light. It runs as a persistent **foreground service**, auto-restarts
+on boot, and reconnects to the broker indefinitely.
+
+Target: **Android 11 (API 30)** minimum.
+
+## Features
+
+- Simple configuration screen (broker host/port/TLS, username, password, topics, friendly name).
+- Settings persisted in `SharedPreferences` (`haled_settings`).
+- Foreground service keeps the MQTT connection alive forever (`START_STICKY` + HiveMQ auto-reconnect).
+- Restarts automatically after device reboot (`BootReceiver`), if the service was enabled.
+- **Home Assistant MQTT Discovery**: the light auto-registers in HA — no YAML needed.
+- JSON-schema light supporting **on/off, brightness, and RGB color**.
+
+## LED hardware logic
+
+The LED driver lives in
+[`LedController.java`](app/src/main/java/com/lafois/rk3566led/led/LedController.java).
+It writes to the write-only sysfs node
+`/sys/devices/platform/led_con_h/zigbee_reset`, using the command format
+`w 0X66RRGGBB`, where `RR`, `GG`, `BB` are the two-digit hex values (00-ff) of the
+red, green and blue channels:
+
+```java
+String command = String.format(Locale.US, "w 0X66%02X%02X%02X", r, g, b);
+try (FileOutputStream fos = new FileOutputStream(LED_PATH)) {
+    fos.write(command.getBytes(StandardCharsets.US_ASCII));
+    fos.flush();
+} catch (IOException e) {
+    Log.e(TAG, "LED write failed", e);
+}
+```
+
+The service scales RGB by brightness and calls `off()` (i.e. `setLedColor(0,0,0)`)
+when the light is turned off.
+
+> **Permissions:** the sysfs node must be writable by the app's UID. On a stock device
+> this typically requires the app to run as a system/privileged app or for the node's
+> ownership/permissions to be relaxed at boot (e.g. via an init script or `chmod`/`chown`).
+
+## Build
+
+Requires JDK 17 and the Android SDK (platform 36, build-tools 36+).
+
+```sh
+export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+./gradlew :app:assembleDebug
+```
+
+Output: `app/build/outputs/apk/debug/app-debug.apk`
+
+Install on a connected device:
+
+```sh
+~/Library/Android/sdk/platform-tools/adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Usage
+
+1. Open the app, fill in the broker host/IP, port, credentials, and (optionally) the
+   base topic and friendly name. Tap **Save settings**.
+2. Tap **Start service**. Grant the notification permission when asked (Android 13+).
+3. The light appears in Home Assistant automatically (Settings → Devices & Services → MQTT).
+
+## MQTT topics
+
+Derived from the base topic (default `haled/tablet`):
+
+| Purpose       | Topic                       | Retained |
+|---------------|-----------------------------|----------|
+| Command (HA→) | `haled/tablet/set`          | no       |
+| State (→HA)   | `haled/tablet/state`        | yes      |
+| Availability  | `haled/tablet/availability` | yes      |
+| Discovery     | `homeassistant/light/<device_id>/config` | yes |
+
+Command/state payloads use HA's JSON light schema:
+
+```json
+{ "state": "ON", "brightness": 200, "color": { "r": 255, "g": 80, "b": 0 } }
+```
+
+## Notes / battery
+
+Android aggressively kills background apps. For 24/7 reliability on this tablet:
+
+- Disable battery optimization for the app (Settings → Apps → HA LED → Battery → Unrestricted).
+- Keep the tablet on its charger; some OEMs only allow persistent services while charging.
+
+The foreground notification is required by Android and cannot be removed while the service runs.
+```
