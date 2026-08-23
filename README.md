@@ -6,6 +6,19 @@ on boot, and reconnects to the broker indefinitely.
 
 Target: **Android 11 (API 30)** minimum.
 
+## Device specificity
+
+⚠️ **This app is specific to a particular device.** It targets the cheap **RK3566-based
+Android tablets** widely sold on AliExpress / Alibaba that ship with an **integrated RGB LED
+strip**. The LED is driven through a device-specific sysfs node
+(`/sys/devices/platform/led_con_h/zigbee_reset`) using a proprietary command format — see
+[LED hardware logic](#led-hardware-logic) below.
+
+If your tablet is a different model, the MQTT / Home Assistant plumbing will still work, but
+you will need to adapt the sysfs path and command format in
+[`LedController.java`](app/src/main/java/com/lafois/rk3566led/led/LedController.java) to match
+your hardware.
+
 ## Features
 
 - Simple configuration screen (broker host/port/TLS, username, password, topics, friendly name).
