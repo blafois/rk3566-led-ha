@@ -32,6 +32,8 @@ your hardware.
   availability and state are re-published on every reconnect and whenever HA restarts
   (HA birth message on `homeassistant/status`).
 - JSON-schema light supporting **on/off, brightness, and RGB color**.
+- **CPU frequency floor raised to 1.1 GHz** (stock: 408 MHz) at boot and whenever the app or
+  service starts — see [CPU frequency floor](#cpu-frequency-floor).
 - **Last light state is persisted**: after an app restart or reboot the LED is restored and HA
   is told the real state, so they never drift apart.
 
@@ -62,6 +64,26 @@ when the light is turned off.
 > **Permissions:** the sysfs node must be writable by the app's UID. On a stock device
 > this typically requires the app to run as a system/privileged app or for the node's
 > ownership/permissions to be relaxed at boot (e.g. via an init script or `chmod`/`chown`).
+
+## CPU frequency floor
+
+The tablet boots with a 408 MHz minimum CPU frequency, which makes it sluggish, and the value
+in sysfs is not persisted across reboots. The app raises `scaling_min_freq` of every cpufreq
+policy to the lowest supported frequency ≥ 1.1 GHz (1104 MHz on the RK3566) — at boot (even if
+the MQTT service is disabled), when the app opens, when the service starts, and re-checks it
+every 5 minutes.
+
+Implementation: [`CpuFreqController.java`](app/src/main/java/com/lafois/rk3566led/cpu/CpuFreqController.java).
+
+- The node is `system:system 0660`, so the app writes it through the tablet's setuid-root
+  `/system/xbin/su` (AOSP syntax `su 0 sh -c …`; SELinux is permissive on these tablets).
+- The Rockchip power HAL (`vendor.power-aidl-rockchip`) resets the floor to 408 MHz after every
+  touch/app-launch boost, so after writing, the app makes the node **read-only (0444)**. The HAL
+  then logs harmless `PowerAIDL: Error opening …scaling_min_freq: Permission denied` lines and
+  no longer applies its interaction boost; the governor still scales up to 1.8 GHz under load.
+- Permissions and value reset on reboot; the app re-applies them at boot.
+
+To change the floor, edit `CpuFreqController.TARGET_MIN_KHZ`.
 
 ## Build
 

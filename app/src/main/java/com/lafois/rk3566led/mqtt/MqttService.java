@@ -23,6 +23,7 @@ import androidx.annotation.Nullable;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
 import com.lafois.rk3566led.R;
+import com.lafois.rk3566led.cpu.CpuFreqController;
 import com.lafois.rk3566led.led.LedController;
 import com.lafois.rk3566led.settings.Settings;
 import com.lafois.rk3566led.ui.MainActivity;
@@ -68,6 +69,8 @@ public class MqttService extends Service {
 
     private static final long BACKOFF_INITIAL_MS = 2_000;
     private static final long BACKOFF_MAX_MS = 60_000;
+    /** How often to verify the CPU frequency floor is still applied. */
+    private static final long CPU_CHECK_INTERVAL_MS = 5 * 60_000;
 
     private Settings settings;
 
@@ -93,6 +96,15 @@ public class MqttService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    /** Re-apply the CPU floor periodically in case something else lowered it. */
+    private final Runnable cpuFreqCheck = new Runnable() {
+        @Override
+        public void run() {
+            CpuFreqController.ensureMinFrequency();
+            worker.postDelayed(this, CPU_CHECK_INTERVAL_MS);
+        }
+    };
+
     private final Runnable reconnectRunnable = () -> {
         reconnectPending = false;
         if (running) connectNow();
@@ -107,6 +119,7 @@ public class MqttService extends Service {
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
         worker.post(this::restoreLightState);
+        worker.post(cpuFreqCheck);
     }
 
     @Override

@@ -16,6 +16,7 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
+import com.lafois.rk3566led.cpu.CpuFreqController;
 import com.lafois.rk3566led.databinding.ActivityMainBinding;
 import com.lafois.rk3566led.mqtt.MqttService;
 import com.lafois.rk3566led.settings.Settings;
@@ -56,6 +57,9 @@ public class MainActivity extends AppCompatActivity {
         });
 
         maybeRequestNotificationPermission();
+
+        // Raise the CPU frequency floor (not persisted by the system across reboots).
+        new Thread(CpuFreqController::ensureMinFrequency, "cpufreq").start();
 
         // Auto-connect on app launch: if the service was previously enabled by the
         // user and we have a broker configured, (re)start it. This also revives the

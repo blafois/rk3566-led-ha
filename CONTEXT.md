@@ -21,9 +21,10 @@ foreground service holds an MQTT connection 24/7, the screen is just for configu
 |------|------|
 | `mqtt/MqttService.java` | Everything that matters: connection lifecycle, reconnect, HA discovery, command handling, state reporting. |
 | `led/LedController.java` | Writes `w 0X66RRGGBB` to the write-only sysfs node `/sys/devices/platform/led_con_h/zigbee_reset`. Stateless, synchronized. |
+| `cpu/CpuFreqController.java` | Raises the CPU frequency floor to 1.1 GHz via `su` and locks the sysfs node read-only. |
 | `settings/Settings.java` | `SharedPreferences` (`haled_settings`): broker config, topics, enabled flag, **and the last applied light state**. |
 | `ui/MainActivity.java` | Config form + Start/Stop. Save restarts a running service so new settings apply. |
-| `mqtt/BootReceiver.java` | Starts the service after boot if it was enabled. |
+| `mqtt/BootReceiver.java` | Re-applies the CPU floor after every boot; starts the service if it was enabled. |
 
 ## Design decisions (and the bugs behind them)
 
@@ -75,6 +76,24 @@ still lit, desyncing HA.
 Partial wake lock and `WIFI_MODE_FULL_HIGH_PERF` lock, so keep-alive pings (30 s) go out
 on time. Acceptable because the tablet is mains-powered and this is its only job.
 
+### 6. CPU floor: write via `su`, then lock the node read-only
+`scaling_min_freq` is `system:system 0660`. These tablets ship a setuid-root
+`/system/xbin/su` usable by any uid (AOSP syntax: `su 0 sh -c '…'` — `su -c` is **not**
+supported) and SELinux is permissive, so the app writes through it.
+
+A plain write does not stick: the Rockchip power HAL (`vendor.power-aidl-rockchip`, runs as
+`system`) boosts to max on every touch / app launch and then writes the *lowest available*
+frequency (408 MHz) back into `scaling_min_freq`, within ~1 s. Verified by watching the node
+around `am start`. The fix is `chmod 0444` after writing: the HAL's writes fail
+(`PowerAIDL: Error opening …: Permission denied` in logcat — expected noise), the floor holds,
+and the interactive governor still reaches 1.8 GHz under load. Trade-off: the HAL's touch boost
+is lost (the 1.1 GHz floor makes it mostly moot). Value and permissions reset on reboot, so
+`BootReceiver` re-applies; the service also re-checks every 5 min.
+
+Testing tip: `run-as com.lafois.rk3566led /system/xbin/su 0 sh -c '…'` runs as root from adb
+(useful to reset the node: `chmod 0664 …; echo 408000 > …; chmod 0660 …`). Note `run-as`
+results can differ from the real app process — confirm in logcat (`CpuFreq` tag).
+
 ## Debugging on the device
 
 The tablet is reached over **wireless ADB**; the port changes whenever wireless debugging
@@ -87,8 +106,8 @@ restarts (check Developer options → Wireless debugging).
 Useful commands:
 
 ```sh
-# App logs (tags: MqttService, LedController, BootReceiver)
-adb logcat -v time | grep -E "MqttService|LedController"
+# App logs (tags: MqttService, LedController, BootReceiver, CpuFreq)
+adb logcat -v time | grep -E "MqttService|LedController|CpuFreq"
 
 # Service state
 adb shell dumpsys activity services com.lafois.rk3566led
@@ -136,6 +155,9 @@ an incident.
 - Connection-drop recovery has been verified by reasoning and by restarts, not yet by a
   controlled broker outage (restart the Mosquitto add-on and watch for
   `retrying in Ns` → `Connected`).
+- CPU floor at boot is implemented (`BootReceiver`) but not yet verified across a real reboot.
+- API level: the tablet is API 30 — avoid newer JDK/Android APIs (e.g. `InputStream.readAllBytes()`
+  is API 33 and crashed the app).
 - No unit tests; the service logic is tightly coupled to Android + HiveMQ.
 - sysfs write permission depends on device setup (see README); `LedController` only logs
   on failure.
