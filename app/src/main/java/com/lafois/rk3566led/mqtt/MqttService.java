@@ -1,5 +1,6 @@
 package com.lafois.rk3566led.mqtt;
 
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,10 +8,17 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.Log;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
@@ -19,24 +27,30 @@ import com.lafois.rk3566led.led.LedController;
 import com.lafois.rk3566led.settings.Settings;
 import com.lafois.rk3566led.ui.MainActivity;
 import com.hivemq.client.mqtt.MqttClient;
-import com.hivemq.client.mqtt.MqttClientState;
+import com.hivemq.client.mqtt.MqttGlobalPublishFilter;
 import com.hivemq.client.mqtt.datatypes.MqttQos;
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient;
-import com.hivemq.client.mqtt.mqtt3.message.connect.connack.Mqtt3ConnAck;
+import com.hivemq.client.mqtt.mqtt3.message.publish.Mqtt3Publish;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Long-running foreground service that bridges Home Assistant MQTT to the device LED.
  *
- * <p>On connect it publishes an MQTT-discovery config so HA auto-creates a JSON-schema
- * RGB light, subscribes to the command topic, and applies received colors via
- * {@link LedController}. State and availability are published back so HA stays in sync.
- * HiveMQ's automatic reconnect keeps the connection alive indefinitely.</p>
+ * <p>On every (re)connect it publishes an MQTT-discovery config so HA auto-creates a
+ * JSON-schema RGB light, marks itself online, subscribes to the command topic and
+ * publishes its state.</p>
+ *
+ * <p>Reconnection is handled here rather than by HiveMQ's automatic reconnect: every
+ * attempt builds a brand-new client (fresh client id, fresh session), with exponential
+ * backoff, and is kicked immediately when the network comes back. All state changes run
+ * on a single worker thread; callbacks from a superseded client are ignored via a
+ * generation counter.</p>
  */
 public class MqttService extends Service {
 
@@ -52,19 +66,46 @@ public class MqttService extends Service {
     public static final String ACTION_STATUS = "com.lafois.rk3566led.STATUS";
     public static final String EXTRA_STATUS = "status";
 
+    private static final long BACKOFF_INITIAL_MS = 2_000;
+    private static final long BACKOFF_MAX_MS = 60_000;
+
     private Settings settings;
+
+    // ---- Worker-thread state (only touched on `worker`) -------------------
+    private HandlerThread workerThread;
+    private Handler worker;
     private Mqtt3AsyncClient client;
+    /** Incremented whenever the current client is replaced; stale callbacks are dropped. */
+    private int generation = 0;
+    private boolean running = false;
+    private boolean connecting = false;
+    private boolean connected = false;
+    private boolean reconnectPending = false;
+    private long backoffMs = BACKOFF_INITIAL_MS;
+    private String activeConfig;
 
     // Current light state (mirrors what we last told HA / the LED).
     private boolean on = false;
     private int brightness = 255;   // 0-255
     private int r = 255, g = 255, b = 255;
 
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+
+    private final Runnable reconnectRunnable = () -> {
+        reconnectPending = false;
+        if (running) connectNow();
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
         settings = new Settings(this);
         createNotificationChannel();
+        workerThread = new HandlerThread("mqtt-worker");
+        workerThread.start();
+        worker = new Handler(workerThread.getLooper());
     }
 
     @Override
@@ -72,52 +113,70 @@ public class MqttService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
 
         if (ACTION_STOP.equals(action)) {
-            shutdown("Stopped");
+            worker.post(() -> shutdown("Stopped"));
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         startForeground(NOTIFICATION_ID, buildNotification("Starting…"));
-        connect();
+        acquireLocks();
+        registerNetworkCallback();
+        worker.post(this::start);
         // START_STICKY: the OS recreates the service if it is killed.
         return START_STICKY;
     }
 
-    // ---- MQTT ------------------------------------------------------------
+    // ---- Connection lifecycle (worker thread) ----------------------------
 
-    private void connect() {
+    /** (Re)start unless already healthy with the same configuration. */
+    private void start() {
         if (!settings.isConfigured()) {
             updateStatus("Not configured");
             return;
         }
-        if (client != null && client.getState() != MqttClientState.DISCONNECTED) {
-            return; // already connecting/connected
+        String cfg = configFingerprint();
+        if (running && cfg.equals(activeConfig) && (connected || connecting)) {
+            return; // healthy, nothing to do
         }
+        if (connected) publishAvailability(false); // config changed: leave cleanly
+        running = true;
+        activeConfig = cfg;
+        backoffMs = BACKOFF_INITIAL_MS;
+        connectNow();
+    }
 
-        final String clientId = settings.getDeviceId() + "_" + UUID.randomUUID().toString().substring(0, 6);
+    /** Drop any existing client and connect with a brand-new one. */
+    private void connectNow() {
+        cancelReconnect();
+        discardClient();
 
-        var base = MqttClient.builder()
+        final int gen = ++generation;
+        final String clientId = settings.getDeviceId() + "_"
+                + UUID.randomUUID().toString().substring(0, 6);
+
+        var builder = MqttClient.builder()
                 .identifier(clientId)
                 .serverHost(settings.getHost())
-                .serverPort(settings.getPort())
-                .automaticReconnectWithDefaultConfig();   // reconnect forever
-
+                .serverPort(settings.getPort());
         if (settings.isTls()) {
-            base.sslWithDefaultConfig();
+            builder.sslWithDefaultConfig();
         }
 
-        client = base.useMqttVersion3()
-                .addConnectedListener(ctx -> Log.i(TAG, "MQTT connected"))
-                .addDisconnectedListener(ctx -> {
-                    Log.w(TAG, "MQTT disconnected: " + ctx.getCause());
-                    updateStatus("Reconnecting…");
-                })
+        // No automaticReconnect(): we rebuild the client ourselves on every failure.
+        Mqtt3AsyncClient c = builder.useMqttVersion3()
+                .addDisconnectedListener(ctx ->
+                        worker.post(() -> onConnectionLost(gen, ctx.getCause())))
                 .buildAsync();
-
+        // Register the message handler before connecting so nothing is missed.
+        c.publishes(MqttGlobalPublishFilter.SUBSCRIBED,
+                publish -> worker.post(() -> onMessage(gen, publish)));
+        client = c;
+        connecting = true;
+        connected = false;
         updateStatus("Connecting…");
 
-        client.connectWith()
+        c.connectWith()
                 .keepAlive(30)
                 .cleanSession(true)
                 .simpleAuth()
@@ -131,38 +190,125 @@ public class MqttService extends Service {
                     .retain(true)
                     .applyWillPublish()
                 .send()
-                .whenComplete((Mqtt3ConnAck ack, Throwable err) -> {
-                    if (err != null) {
-                        Log.e(TAG, "Connect failed", err);
-                        updateStatus("Connect failed: " + err.getMessage());
-                    } else {
-                        onConnected();
+                .whenComplete((ack, err) -> worker.post(() -> {
+                    if (gen != generation) {
+                        // Superseded while connecting: don't leave a zombie session open.
+                        if (err == null) c.disconnect();
+                        return;
                     }
-                });
+                    if (err != null) onConnectionLost(gen, err);
+                    else onConnected(gen);
+                }));
     }
 
-    private void onConnected() {
+    private void onConnected(int gen) {
+        if (gen != generation || !running) return;
+        connecting = false;
+        connected = true;
+        backoffMs = BACKOFF_INITIAL_MS;
+        Log.i(TAG, "MQTT connected");
         updateStatus("Connected");
+
+        subscribe(settings.commandTopic());
+        subscribe(haStatusTopic());            // HA birth message → re-announce
+        subscribe(settings.availabilityTopic()); // self-heal a stale "offline" will
         publishDiscovery();
         publishAvailability(true);
-        subscribeCommands();
-        publishState();   // initial state
+        publishState();
     }
 
-    private void subscribeCommands() {
-        client.subscribeWith()
-                .topicFilter(settings.commandTopic())
-                .qos(MqttQos.AT_LEAST_ONCE)
-                .callback(publish -> {
-                    String payload = new String(
-                            publish.getPayloadAsBytes(), StandardCharsets.UTF_8);
-                    handleCommand(payload);
-                })
-                .send()
-                .whenComplete((subAck, err) -> {
-                    if (err != null) Log.e(TAG, "Subscribe failed", err);
-                    else Log.i(TAG, "Subscribed to " + settings.commandTopic());
-                });
+    /** Called for failed connect attempts and for drops of an established connection. */
+    private void onConnectionLost(int gen, Throwable cause) {
+        if (gen != generation || !running) return;
+        if (!connecting && !connected) return; // already handled for this generation
+        connecting = false;
+        connected = false;
+        Log.w(TAG, "MQTT connection lost: " + cause);
+        scheduleReconnect();
+    }
+
+    private void scheduleReconnect() {
+        if (reconnectPending) return;
+        long jitter = ThreadLocalRandom.current().nextLong(backoffMs / 4 + 1);
+        long delay = backoffMs + jitter;
+        backoffMs = Math.min(backoffMs * 2, BACKOFF_MAX_MS);
+        reconnectPending = true;
+        worker.postDelayed(reconnectRunnable, delay);
+        updateStatus("Disconnected – retrying in " + (delay / 1000) + "s");
+    }
+
+    private void cancelReconnect() {
+        worker.removeCallbacks(reconnectRunnable);
+        reconnectPending = false;
+    }
+
+    /** Network came back: retry right away instead of waiting out the backoff. */
+    private void onNetworkAvailable() {
+        if (!running || connected || connecting) return;
+        Log.i(TAG, "Network available – reconnecting now");
+        backoffMs = BACKOFF_INITIAL_MS;
+        connectNow();
+    }
+
+    private void discardClient() {
+        Mqtt3AsyncClient old = client;
+        client = null;
+        connecting = false;
+        connected = false;
+        if (old != null) {
+            try {
+                old.disconnect();
+            } catch (Exception e) {
+                Log.d(TAG, "discard disconnect", e);
+            }
+        }
+    }
+
+    private void shutdown(String status) {
+        running = false;
+        generation++; // ignore any further callbacks from the current client
+        cancelReconnect();
+        Mqtt3AsyncClient c = client;
+        if (c != null && connected) {
+            c.publishWith()
+                    .topic(settings.availabilityTopic())
+                    .payload("offline".getBytes(StandardCharsets.UTF_8))
+                    .qos(MqttQos.AT_LEAST_ONCE)
+                    .retain(true)
+                    .send()
+                    .whenComplete((res, err) -> c.disconnect());
+            client = null;
+            connected = false;
+        } else {
+            discardClient();
+        }
+        activeConfig = null;
+        updateStatus(status);
+    }
+
+    // ---- Messages (worker thread) ----------------------------------------
+
+    private void onMessage(int gen, Mqtt3Publish publish) {
+        if (gen != generation || !connected) return;
+        String topic = publish.getTopic().toString();
+        String payload = new String(publish.getPayloadAsBytes(), StandardCharsets.UTF_8);
+
+        if (topic.equals(settings.commandTopic())) {
+            handleCommand(payload);
+        } else if (topic.equals(haStatusTopic())) {
+            if ("online".equals(payload)) {
+                Log.i(TAG, "Home Assistant came online – re-announcing");
+                publishDiscovery();
+                publishAvailability(true);
+                publishState();
+            }
+        } else if (topic.equals(settings.availabilityTopic())) {
+            // A previous session's Last Will can land after we said "online".
+            if ("offline".equals(payload)) {
+                Log.i(TAG, "Stale 'offline' on availability topic – correcting");
+                publishAvailability(true);
+            }
+        }
     }
 
     /** Handle a JSON-schema light command from HA. */
@@ -203,8 +349,34 @@ public class MqttService extends Service {
         }
     }
 
-    private void publishState() {
+    // ---- Publishing helpers (worker thread) ------------------------------
+
+    private void subscribe(String topic) {
         if (client == null) return;
+        client.subscribeWith()
+                .topicFilter(topic)
+                .qos(MqttQos.AT_LEAST_ONCE)
+                .send()
+                .whenComplete((subAck, err) -> {
+                    if (err != null) Log.e(TAG, "Subscribe failed: " + topic, err);
+                    else Log.i(TAG, "Subscribed to " + topic);
+                });
+    }
+
+    private void publish(String topic, String payload) {
+        if (client == null) return;
+        client.publishWith()
+                .topic(topic)
+                .payload(payload.getBytes(StandardCharsets.UTF_8))
+                .qos(MqttQos.AT_LEAST_ONCE)
+                .retain(true)
+                .send()
+                .whenComplete((res, err) -> {
+                    if (err != null) Log.w(TAG, "Publish failed: " + topic + ": " + err);
+                });
+    }
+
+    private void publishState() {
         try {
             JSONObject state = new JSONObject();
             state.put("state", on ? "ON" : "OFF");
@@ -215,26 +387,14 @@ public class MqttService extends Service {
             color.put("b", b);
             state.put("color", color);
             state.put("color_mode", "rgb");
-
-            client.publishWith()
-                    .topic(settings.stateTopic())
-                    .payload(state.toString().getBytes(StandardCharsets.UTF_8))
-                    .qos(MqttQos.AT_LEAST_ONCE)
-                    .retain(true)
-                    .send();
+            publish(settings.stateTopic(), state.toString());
         } catch (JSONException e) {
             Log.e(TAG, "publishState", e);
         }
     }
 
     private void publishAvailability(boolean online) {
-        if (client == null) return;
-        client.publishWith()
-                .topic(settings.availabilityTopic())
-                .payload((online ? "online" : "offline").getBytes(StandardCharsets.UTF_8))
-                .qos(MqttQos.AT_LEAST_ONCE)
-                .retain(true)
-                .send();
+        publish(settings.availabilityTopic(), online ? "online" : "offline");
     }
 
     /** Publish Home Assistant MQTT-discovery config for a JSON-schema RGB light. */
@@ -259,29 +419,86 @@ public class MqttService extends Service {
             cfg.put("supported_color_modes", new org.json.JSONArray().put("rgb"));
             cfg.put("device", device);
 
-            client.publishWith()
-                    .topic(settings.discoveryTopic())
-                    .payload(cfg.toString().getBytes(StandardCharsets.UTF_8))
-                    .qos(MqttQos.AT_LEAST_ONCE)
-                    .retain(true)
-                    .send();
+            publish(settings.discoveryTopic(), cfg.toString());
             Log.i(TAG, "Published discovery to " + settings.discoveryTopic());
         } catch (JSONException e) {
             Log.e(TAG, "publishDiscovery", e);
         }
     }
 
-    private void shutdown(String status) {
-        updateStatus(status);
-        if (client != null) {
-            try {
-                publishAvailability(false);
-                client.disconnect();
-            } catch (Exception e) {
-                Log.w(TAG, "disconnect", e);
+    private String haStatusTopic() {
+        return settings.getDiscoveryPrefix() + "/status";
+    }
+
+    private String configFingerprint() {
+        return settings.getHost() + '|' + settings.getPort() + '|' + settings.isTls() + '|'
+                + settings.getUser() + '|' + settings.getPassword() + '|'
+                + settings.getBaseTopic() + '|' + settings.getDeviceName() + '|'
+                + settings.getDiscoveryPrefix();
+    }
+
+    // ---- Network / power -------------------------------------------------
+
+    private void registerNetworkCallback() {
+        if (networkCallback != null) return;
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm == null) return;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(@NonNull Network network) {
+                worker.post(MqttService.this::onNetworkAvailable);
             }
-            client = null;
+        };
+        try {
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "registerDefaultNetworkCallback", e);
+            networkCallback = null;
         }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (networkCallback == null) return;
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm != null) {
+            try {
+                cm.unregisterNetworkCallback(networkCallback);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        networkCallback = null;
+    }
+
+    /**
+     * Keep the CPU and Wi-Fi radio awake so keep-alive pings go out on time. This is a
+     * mains-powered wall tablet whose whole job is to hold this connection open.
+     */
+    @SuppressLint("WakelockTimeout")
+    @SuppressWarnings("deprecation") // WIFI_MODE_FULL_HIGH_PERF: still honoured on API 30
+    private void acquireLocks() {
+        if (wakeLock == null) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haled:mqtt");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+        }
+        if (wifiLock == null) {
+            WifiManager wm = getApplicationContext().getSystemService(WifiManager.class);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "haled:mqtt");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+        }
+    }
+
+    private void releaseLocks() {
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        wakeLock = null;
+        wifiLock = null;
     }
 
     // ---- Notification / status ------------------------------------------
@@ -328,7 +545,10 @@ public class MqttService extends Service {
 
     @Override
     public void onDestroy() {
-        shutdown("Stopped");
+        unregisterNetworkCallback();
+        worker.post(() -> shutdown("Stopped"));
+        workerThread.quitSafely();
+        releaseLocks();
         super.onDestroy();
     }
 

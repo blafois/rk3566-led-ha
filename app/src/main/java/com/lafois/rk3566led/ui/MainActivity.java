@@ -120,6 +120,10 @@ public class MainActivity extends AppCompatActivity {
 
         Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show();
         loadIntoFields();
+        // Apply new settings to a running service (it reconnects if anything changed).
+        if (settings.isEnabled()) {
+            MqttService.start(this);
+        }
     }
 
     private void startService() {
