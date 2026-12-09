@@ -22,11 +22,20 @@ your hardware.
 ## Features
 
 - Simple configuration screen (broker host/port/TLS, username, password, topics, friendly name).
-- Settings persisted in `SharedPreferences` (`haled_settings`).
-- Foreground service keeps the MQTT connection alive forever (`START_STICKY` + HiveMQ auto-reconnect).
+- Settings persisted in `SharedPreferences` (`haled_settings`); saving while the service runs
+  applies the new settings immediately.
+- Foreground service (`START_STICKY`) keeps the MQTT connection alive forever. Reconnection is
+  handled by the app: a fresh client on every attempt, exponential backoff (2 s → 60 s), and an
+  immediate retry when the network comes back.
 - Restarts automatically after device reboot (`BootReceiver`), if the service was enabled.
-- **Home Assistant MQTT Discovery**: the light auto-registers in HA — no YAML needed.
+- **Home Assistant MQTT Discovery**: the light auto-registers in HA — no YAML needed. Discovery,
+  availability and state are re-published on every reconnect and whenever HA restarts
+  (HA birth message on `homeassistant/status`).
 - JSON-schema light supporting **on/off, brightness, and RGB color**.
+- **Last light state is persisted**: after an app restart or reboot the LED is restored and HA
+  is told the real state, so they never drift apart.
+
+See [CONTEXT.md](CONTEXT.md) for design notes and on-device debugging.
 
 ## LED hardware logic
 
@@ -88,6 +97,12 @@ Derived from the base topic (default `haled/tablet`):
 | State (→HA)   | `haled/tablet/state`        | yes      |
 | Availability  | `haled/tablet/availability` | yes      |
 | Discovery     | `homeassistant/light/<device_id>/config` | yes |
+| HA status (subscribed) | `homeassistant/status` | — |
+
+`homeassistant` is the configurable discovery prefix. Availability is `online` / `offline`;
+`offline` is also the MQTT Last Will, so the broker publishes it if the tablet drops off.
+The app subscribes to its own availability topic and corrects a stale `offline` left behind
+by an earlier session.
 
 Command/state payloads use HA's JSON light schema:
 
@@ -101,6 +116,9 @@ Android aggressively kills background apps. For 24/7 reliability on this tablet:
 
 - Disable battery optimization for the app (Settings → Apps → HA LED → Battery → Unrestricted).
 - Keep the tablet on its charger; some OEMs only allow persistent services while charging.
+
+While running, the service holds a partial wake lock and a Wi-Fi lock so MQTT keep-alives
+(every 30 s) go out on time. That suits a mains-powered wall tablet but would drain a battery.
 
 The foreground notification is required by Android and cannot be removed while the service runs.
 ```
