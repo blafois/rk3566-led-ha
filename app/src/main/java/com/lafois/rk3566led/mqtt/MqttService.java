@@ -106,6 +106,7 @@ public class MqttService extends Service {
         workerThread = new HandlerThread("mqtt-worker");
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        worker.post(this::restoreLightState);
     }
 
     @Override
@@ -331,10 +332,27 @@ public class MqttService extends Service {
             }
 
             applyToLed();
+            settings.saveLightState(on, brightness, r, g, b);
             publishState();
         } catch (JSONException e) {
             Log.e(TAG, "Bad command payload: " + payload, e);
         }
+    }
+
+    /**
+     * Reload the last applied state and drive the LED with it, so the in-memory state,
+     * the hardware and what we report to HA agree after a process restart or reboot.
+     */
+    private void restoreLightState() {
+        on = settings.isLightOn();
+        brightness = settings.getLightBrightness();
+        int rgb = settings.getLightRgb();
+        r = (rgb >> 16) & 0xFF;
+        g = (rgb >> 8) & 0xFF;
+        b = rgb & 0xFF;
+        Log.i(TAG, "Restored light state: on=" + on + " bri=" + brightness
+                + String.format(" rgb=#%06X", rgb));
+        applyToLed();
     }
 
     /** Scale RGB by brightness and on/off, then drive the hardware. */

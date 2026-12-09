@@ -96,6 +96,35 @@ public class Settings {
         return !getHost().trim().isEmpty();
     }
 
+    // ---- Last light state ------------------------------------------------
+    // The LED can only be changed by this app, so the last state we applied is the
+    // truth. Persisting it lets a restarted service report (and restore) it.
+
+    private static final String KEY_LIGHT_ON = "light_on";
+    private static final String KEY_LIGHT_BRIGHTNESS = "light_brightness";
+    private static final String KEY_LIGHT_RGB = "light_rgb";
+
+    public boolean isLightOn() {
+        return prefs.getBoolean(KEY_LIGHT_ON, false);
+    }
+
+    public int getLightBrightness() {
+        return prefs.getInt(KEY_LIGHT_BRIGHTNESS, 255);
+    }
+
+    /** Packed 0xRRGGBB. */
+    public int getLightRgb() {
+        return prefs.getInt(KEY_LIGHT_RGB, 0xFFFFFF);
+    }
+
+    public void saveLightState(boolean on, int brightness, int r, int g, int b) {
+        prefs.edit()
+                .putBoolean(KEY_LIGHT_ON, on)
+                .putInt(KEY_LIGHT_BRIGHTNESS, brightness)
+                .putInt(KEY_LIGHT_RGB, (r << 16) | (g << 8) | b)
+                .apply();
+    }
+
     // ---- Derived topics --------------------------------------------------
 
     public String commandTopic() {
